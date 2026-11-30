@@ -454,6 +454,24 @@ namespace Mkopa.OutboundSms.Application.Tests.Subscribers
         }
 
         [Fact]
+        public async Task HandleAsync_RetryMarkerSaveFails_RedeliveryRemainsUnresolved()
+        {
+            ProviderReturns(new ProviderResult(ProviderResultStatus.NotAccepted));
+            commandStore.Configure()
+                .MarkRetryScheduledAsync(Arg.Any<Guid>(), Arg.Any<int>(), Arg.Any<CancellationToken>())
+                .Returns(Task.FromException(new IOException("private-store-detail")));
+
+            await Assert.ThrowsAsync<IOException>(() => subscriber.HandleAsync(command, default));
+            var redelivery = await subscriber.HandleAsync(command, default);
+
+            Assert.Equal(HandlingResult.Unresolved, redelivery);
+            await smsProvider.Received(1).SendAsync(command, Arg.Any<CancellationToken>());
+            Assert.Empty(published);
+            Assert.Empty(scheduled);
+            Assert.False(store.IsRetryScheduled(command.CommandId, 1));
+        }
+
+        [Fact]
         public async Task HandleAsync_EarlierAttemptRedeliveredAfterRetryStarted_IsIgnored()
         {
             ProviderReturns(new ProviderResult(ProviderResultStatus.NotAccepted));
@@ -510,6 +528,32 @@ namespace Mkopa.OutboundSms.Application.Tests.Subscribers
                 () => subscriber.HandleAsync(command, new CancellationToken(canceled: true)));
 
             AssertNoExternalCalls();
+        }
+
+        [Fact]
+        public async Task HandleAsync_CancelledAfterNotAccepted_RedeliverySchedulesRetryWithoutResubmitting()
+        {
+            using var cts = new CancellationTokenSource();
+            smsProvider.Configure().SendAsync(Arg.Any<SendSms>(), Arg.Any<CancellationToken>())
+                .Returns(_ =>
+                {
+                    cts.Cancel();
+                    return Task.FromResult(new ProviderResult(ProviderResultStatus.NotAccepted));
+                });
+
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => subscriber.HandleAsync(command, cts.Token));
+
+            await commandStore.Received(1)
+                .MarkRetryScheduledAsync(command.CommandId, 1, CancellationToken.None);
+            Assert.True(store.IsRetryScheduled(command.CommandId, 1));
+            Assert.Empty(published);
+
+            var redelivery = await subscriber.HandleAsync(command, default);
+
+            Assert.Equal(HandlingResult.RetryScheduled, redelivery);
+            await smsProvider.Received(1).SendAsync(command, Arg.Any<CancellationToken>());
+            Assert.Equal(2, Assert.Single(scheduled).Attempt);
+            Assert.Empty(published);
         }
 
         [Theory]
