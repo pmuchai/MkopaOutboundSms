@@ -44,7 +44,7 @@ namespace Mkopa.OutboundSms.Infrastructure.ServiceBus
         /// </summary>
         public static ServiceBusMessage FromEvent<TEvent>(TEvent @event) => @event is SmsSubmissionOutcome outcome
             ? Create(outcome, outcome.EventId.ToString(), outcome.CommandId)
-            : Create(@event, messageId: null, commandId: null);
+            : Create(@event, messageId: Guid.NewGuid().ToString(), commandId: null);
 
         public static T ReadBody<T>(ServiceBusReceivedMessage message) =>
             message.Body.ToObjectFromJson<T>(Json) ?? throw new FormatException($"The {typeof(T).Name} body is empty.");

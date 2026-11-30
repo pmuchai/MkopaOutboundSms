@@ -77,6 +77,17 @@ namespace Mkopa.OutboundSms.Infrastructure.Tests.ServiceBus
             Assert.Contains("\"status\":\"Accepted\"", message.Body.ToString());
         }
 
+        [Fact]
+        public async Task PublishAsync_SendsOtherEventsWithGeneratedMessageId()
+        {
+            await new ServiceBusEventPublisher(sender).PublishAsync("event", CancellationToken.None);
+
+            var message = (ServiceBusMessage)sender.ReceivedCalls().Single().GetArguments()[0]!;
+            Assert.False(string.IsNullOrEmpty(message.MessageId));
+            Assert.Null(message.CorrelationId);
+            Assert.Null(message.SessionId);
+        }
+
         private static ServiceBusReceivedMessage Receive(ServiceBusMessage message) =>
             ServiceBusModelFactory.ServiceBusReceivedMessage(body: message.Body, properties: message.ApplicationProperties);
     }
