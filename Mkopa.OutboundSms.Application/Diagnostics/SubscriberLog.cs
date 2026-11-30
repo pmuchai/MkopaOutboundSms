@@ -25,5 +25,11 @@ namespace Mkopa.OutboundSms.Application.Diagnostics
 
         [LoggerMessage(EventId = 1006, Level = LogLevel.Error, Message = "SMS provider returned a null or unsupported result for command {CommandId}; recording unknown outcome.")]
         internal static partial void ProviderContractViolation(ILogger logger, Guid commandId);
+
+        [LoggerMessage(EventId = 1007, Level = LogLevel.Warning, Message = "SMS provider did not accept command {CommandId} on attempt {Attempt}; scheduled attempt {NextAttempt} in {Delay}.")]
+        internal static partial void RetryScheduled(ILogger logger, Guid commandId, int attempt, int nextAttempt, TimeSpan delay);
+
+        [LoggerMessage(EventId = 1008, Level = LogLevel.Information, Message = "Ignored stale delivery of attempt {Attempt} for command {CommandId}; attempt {CurrentAttempt} has already started.")]
+        internal static partial void StaleDeliveryIgnored(ILogger logger, Guid commandId, int attempt, int currentAttempt);
     }
 }

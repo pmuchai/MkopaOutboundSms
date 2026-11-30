@@ -14,7 +14,7 @@ namespace Mkopa.OutboundSms.Contracts.Events
         /// <summary>The provider permanently refused the request; resending will not help.</summary>
         Rejected,
 
-        /// <summary>The provider definitely did not accept the request; if transient, it could be retried.</summary>
+        /// <summary>The provider definitely did not accept the request, even after retries; resending is safe.</summary>
         NotAccepted,
 
         /// <summary>Acceptance could not be established; do not resend blindly.</summary>

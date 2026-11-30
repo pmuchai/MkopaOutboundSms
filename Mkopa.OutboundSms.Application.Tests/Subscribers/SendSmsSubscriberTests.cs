@@ -5,8 +5,8 @@ using Mkopa.OutboundSms.Application.Enums;
 using Mkopa.OutboundSms.Contracts.Events;
 using Mkopa.OutboundSms.Application.Models;
 using Mkopa.OutboundSms.Application.Subscribers;
-using Mkopa.OutboundSms.Application.Tests.Doubles;
 using Mkopa.OutboundSms.Application.Validation;
+using Mkopa.OutboundSms.Infrastructure.Persistence;
 using NSubstitute;
 using NSubstitute.Extensions;
 using System.Collections.Concurrent;
@@ -15,7 +15,7 @@ using System.Diagnostics.Metrics;
 namespace Mkopa.OutboundSms.Application.Tests.Subscribers
 {
     /// <summary>
-    /// Tests SMS submission, validation, idempotency, failure handling, cancellation, and observability.
+    /// Tests SMS submission, validation, idempotency, retries, failure handling, cancellation, and observability.
     /// </summary>
     public sealed class SendSmsSubscriberTests
     {
@@ -23,11 +23,20 @@ namespace Mkopa.OutboundSms.Application.Tests.Subscribers
         private const string MessageText = "private-message-content";
         private const string PrivateDetail = "private-provider-detail";
 
+        private static readonly RetryOptions TestRetryOptions = new()
+        {
+            MaxAttempts = 3,
+            BaseDelay = TimeSpan.FromSeconds(10),
+            MaxDelay = TimeSpan.FromSeconds(15)
+        };
+
         private readonly InMemoryCommandStore store = new();
         private readonly ConcurrentQueue<SmsSubmissionOutcome> published = new();
+        private readonly ConcurrentQueue<(SendSms Command, int Attempt, TimeSpan Delay)> scheduled = new();
         private readonly ICommandStore commandStore = Substitute.For<ICommandStore>();
         private readonly ISmsProvider smsProvider = Substitute.For<ISmsProvider>();
         private readonly IEventPublisher eventPublisher = Substitute.For<IEventPublisher>();
+        private readonly IRetryScheduler retryScheduler = Substitute.For<IRetryScheduler>();
         private readonly ILogger<SendSmsSubscriber> logger = Substitute.For<ILogger<SendSmsSubscriber>>();
         private readonly SendSms command = CreateCommand(Guid.NewGuid());
         private readonly SendSmsSubscriber subscriber;
@@ -39,6 +48,12 @@ namespace Mkopa.OutboundSms.Application.Tests.Subscribers
             // The substitute delegates to the in-memory store so calls can be both verified and faulted.
             commandStore.TryAcquireAsync(Arg.Any<Guid>(), Arg.Any<CancellationToken>())
                 .Returns(call => store.TryAcquireAsync(call.ArgAt<Guid>(0), call.ArgAt<CancellationToken>(1)));
+            commandStore.TryBeginRetryAsync(Arg.Any<Guid>(), Arg.Any<int>(), Arg.Any<CancellationToken>())
+                .Returns(call => store.TryBeginRetryAsync(
+                    call.ArgAt<Guid>(0), call.ArgAt<int>(1), call.ArgAt<CancellationToken>(2)));
+            commandStore.MarkRetryScheduledAsync(Arg.Any<Guid>(), Arg.Any<int>(), Arg.Any<CancellationToken>())
+                .Returns(call => store.MarkRetryScheduledAsync(
+                    call.ArgAt<Guid>(0), call.ArgAt<int>(1), call.ArgAt<CancellationToken>(2)));
             commandStore.SaveOutcomeAsync(Arg.Any<SmsSubmissionOutcome>(), Arg.Any<CancellationToken>())
                 .Returns(call => store.SaveOutcomeAsync(
                     call.ArgAt<SmsSubmissionOutcome>(0), call.ArgAt<CancellationToken>(1)));
@@ -50,8 +65,13 @@ namespace Mkopa.OutboundSms.Application.Tests.Subscribers
             eventPublisher.PublishAsync(Arg.Any<SmsSubmissionOutcome>(), Arg.Any<CancellationToken>())
                 .Returns(call => Publish(call.ArgAt<SmsSubmissionOutcome>(0), call.ArgAt<CancellationToken>(1)));
 
+            // The test plays the broker: scheduled retries are queued here and delivered explicitly.
+            retryScheduler.ScheduleAsync(Arg.Any<SendSms>(), Arg.Any<int>(), Arg.Any<TimeSpan>(), Arg.Any<CancellationToken>())
+                .Returns(call => Schedule(
+                    call.ArgAt<SendSms>(0), call.ArgAt<int>(1), call.ArgAt<TimeSpan>(2), call.ArgAt<CancellationToken>(3)));
+
             subscriber = new SendSmsSubscriber(
-                smsProvider, commandStore, eventPublisher, new SendSmsValidator(), logger);
+                smsProvider, commandStore, eventPublisher, retryScheduler, new SendSmsValidator(), TestRetryOptions, logger);
         }
 
         public enum ProviderFailure
@@ -91,8 +111,6 @@ namespace Mkopa.OutboundSms.Application.Tests.Subscribers
         [Theory]
         [InlineData(ProviderResultStatus.Rejected, null, HandlingResult.Rejected, SmsSubmissionStatus.Rejected, "PROVIDER_REJECTED")]
         [InlineData(ProviderResultStatus.Rejected, "INVALID_DESTINATION", HandlingResult.Rejected, SmsSubmissionStatus.Rejected, "INVALID_DESTINATION")]
-        [InlineData(ProviderResultStatus.NotAccepted, null, HandlingResult.NotAccepted, SmsSubmissionStatus.NotAccepted, "PROVIDER_NOT_ACCEPTED")]
-        [InlineData(ProviderResultStatus.NotAccepted, "RETRY_EXHAUSTED", HandlingResult.NotAccepted, SmsSubmissionStatus.NotAccepted, "RETRY_EXHAUSTED")]
         [InlineData(ProviderResultStatus.Unknown, null, HandlingResult.Unknown, SmsSubmissionStatus.Unknown, "PROVIDER_OUTCOME_UNKNOWN")]
         [InlineData(ProviderResultStatus.Unknown, "GATEWAY_TIMEOUT", HandlingResult.Unknown, SmsSubmissionStatus.Unknown, "GATEWAY_TIMEOUT")]
         public async Task HandleAsync_ProviderDoesNotAccept_PublishesMatchingStatusAndErrorCode(
@@ -112,6 +130,8 @@ namespace Mkopa.OutboundSms.Application.Tests.Subscribers
             Assert.Equal(expectedErrorCode, outcome.ErrorCode);
             Assert.Equal("provider-ref", outcome.ProviderReference);
             Assert.Equal(outcome, store.GetOutcome(command.CommandId));
+            // A rejection is permanent and an unknown result may have been sent, so neither is retried.
+            Assert.Empty(retryScheduler.ReceivedCalls());
         }
 
         [Theory]
@@ -133,6 +153,7 @@ namespace Mkopa.OutboundSms.Application.Tests.Subscribers
             Assert.Equal(SmsSubmissionStatus.Unknown, outcome.Status);
             Assert.Equal(expectedErrorCode, outcome.ErrorCode);
             Assert.Equal(outcome, store.GetOutcome(command.CommandId));
+            Assert.Empty(retryScheduler.ReceivedCalls());
 
             var logs = GetLogEntries();
             Assert.Single(logs, entry => entry.Level == LogLevel.Error);
@@ -215,7 +236,7 @@ namespace Mkopa.OutboundSms.Application.Tests.Subscribers
             var throwingValidator = Substitute.For<ICommandValidator>();
             throwingValidator.Validate(Arg.Any<SendSms>()).Returns(_ => throw failure);
             var failingSubscriber = new SendSmsSubscriber(
-                smsProvider, commandStore, eventPublisher, throwingValidator, logger);
+                smsProvider, commandStore, eventPublisher, retryScheduler, throwingValidator, TestRetryOptions, logger);
 
             var actual = await Record.ExceptionAsync(() => failingSubscriber.HandleAsync(command, default));
 
@@ -348,6 +369,138 @@ namespace Mkopa.OutboundSms.Application.Tests.Subscribers
 
         #endregion
 
+        #region Retries
+
+        [Fact]
+        public async Task HandleAsync_NotAcceptedThenAccepted_RetriesFullCommandAndPublishesOnlyFinalOutcome()
+        {
+            smsProvider.Configure().SendAsync(Arg.Any<SendSms>(), Arg.Any<CancellationToken>())
+                .Returns(
+                    new ProviderResult(ProviderResultStatus.NotAccepted, ErrorCode: "THROTTLED"),
+                    new ProviderResult(ProviderResultStatus.Accepted, "provider-ref"));
+
+            var first = await subscriber.HandleAsync(command, default);
+
+            Assert.Equal(HandlingResult.RetryScheduled, first);
+            Assert.Empty(published);
+            Assert.Null(store.GetOutcome(command.CommandId));
+            var retry = Assert.Single(scheduled);
+            // The store must not hold the message body, so the retry carries the full command.
+            Assert.Same(command, retry.Command);
+            Assert.Equal(2, retry.Attempt);
+            Assert.InRange(retry.Delay, TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(10));
+
+            var second = await DeliverScheduledRetryAsync();
+
+            Assert.Equal(HandlingResult.Accepted, second);
+            Assert.Empty(scheduled);
+            await smsProvider.Received(2).SendAsync(command, Arg.Any<CancellationToken>());
+            var outcome = Assert.Single(published);
+            Assert.Equal(SmsSubmissionStatus.Accepted, outcome.Status);
+            Assert.Equal(outcome, store.GetOutcome(command.CommandId));
+        }
+
+        [Theory]
+        [InlineData(null, "PROVIDER_NOT_ACCEPTED")]
+        [InlineData("THROTTLED", "THROTTLED")]
+        public async Task HandleAsync_NotAcceptedOnEveryAttempt_PublishesNotAcceptedAfterMaxAttempts(
+            string? providerErrorCode, string expectedErrorCode)
+        {
+            ProviderReturns(new ProviderResult(ProviderResultStatus.NotAccepted, "provider-ref", providerErrorCode));
+
+            var results = new List<HandlingResult> { await subscriber.HandleAsync(command, default) };
+            var retries = new List<(SendSms Command, int Attempt, TimeSpan Delay)>();
+            while (scheduled.TryPeek(out var retry))
+            {
+                retries.Add(retry);
+                results.Add(await DeliverScheduledRetryAsync());
+            }
+
+            Assert.Equal(
+                new[] { HandlingResult.RetryScheduled, HandlingResult.RetryScheduled, HandlingResult.NotAccepted },
+                results);
+            Assert.Equal(new[] { 2, 3 }, retries.Select(retry => retry.Attempt));
+            // Backoff doubles from BaseDelay up to MaxDelay; equal jitter waits between half and all of it.
+            Assert.InRange(retries[0].Delay, TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(10));
+            Assert.InRange(retries[1].Delay, TimeSpan.FromSeconds(7.5), TimeSpan.FromSeconds(15));
+            await smsProvider.Received(3).SendAsync(command, Arg.Any<CancellationToken>());
+            var outcome = Assert.Single(published);
+            Assert.Equal(SmsSubmissionStatus.NotAccepted, outcome.Status);
+            Assert.Equal(expectedErrorCode, outcome.ErrorCode);
+            Assert.Equal("provider-ref", outcome.ProviderReference);
+            Assert.Equal(outcome, store.GetOutcome(command.CommandId));
+        }
+
+        [Fact]
+        public async Task HandleAsync_SchedulingFails_RedeliveryReschedulesWithoutResubmitting()
+        {
+            ProviderReturns(new ProviderResult(ProviderResultStatus.NotAccepted));
+            var scheduleAttempts = 0;
+            retryScheduler.Configure()
+                .ScheduleAsync(Arg.Any<SendSms>(), Arg.Any<int>(), Arg.Any<TimeSpan>(), Arg.Any<CancellationToken>())
+                .Returns(call => ++scheduleAttempts == 1
+                    ? Task.FromException(new IOException("broker unavailable"))
+                    : Schedule(
+                        call.ArgAt<SendSms>(0), call.ArgAt<int>(1), call.ArgAt<TimeSpan>(2), call.ArgAt<CancellationToken>(3)));
+
+            await Assert.ThrowsAsync<IOException>(() => subscriber.HandleAsync(command, default));
+            var redelivery = await subscriber.HandleAsync(command, default);
+
+            // The retry was recorded before scheduling, so the redelivery only schedules it again.
+            Assert.Equal(HandlingResult.RetryScheduled, redelivery);
+            await smsProvider.Received(1).SendAsync(command, Arg.Any<CancellationToken>());
+            Assert.Equal(2, Assert.Single(scheduled).Attempt);
+            Assert.Empty(published);
+        }
+
+        [Fact]
+        public async Task HandleAsync_EarlierAttemptRedeliveredAfterRetryStarted_IsIgnored()
+        {
+            ProviderReturns(new ProviderResult(ProviderResultStatus.NotAccepted));
+            await subscriber.HandleAsync(command, default);
+            await DeliverScheduledRetryAsync();
+
+            // For example, the broker lock on the first delivery expired before it was acknowledged.
+            var result = await subscriber.HandleAsync(command, default);
+
+            Assert.Equal(HandlingResult.Stale, result);
+            await smsProvider.Received(2).SendAsync(command, Arg.Any<CancellationToken>());
+            Assert.Equal(3, Assert.Single(scheduled).Attempt);
+            Assert.Empty(published);
+        }
+
+        [Fact]
+        public async Task HandleAsync_ConcurrentDeliveriesOfSameRetry_SubmitOnce()
+        {
+            var retryResponse = new TaskCompletionSource<ProviderResult>(
+                TaskCreationOptions.RunContinuationsAsynchronously);
+            smsProvider.Configure().SendAsync(Arg.Any<SendSms>(), Arg.Any<CancellationToken>())
+                .Returns(Task.FromResult(new ProviderResult(ProviderResultStatus.NotAccepted)), retryResponse.Task);
+            await subscriber.HandleAsync(command, default);
+            Assert.True(scheduled.TryDequeue(out var retry));
+            var delivery = new DeliveryContext(retry.Attempt);
+
+            var owner = subscriber.HandleAsync(retry.Command, delivery, default);
+            HandlingResult[] duplicates;
+            try
+            {
+                duplicates = await Task.WhenAll(Enumerable.Range(0, 8)
+                        .Select(_ => Task.Run(() => subscriber.HandleAsync(retry.Command, delivery, default))))
+                    .WaitAsync(TimeSpan.FromSeconds(5));
+            }
+            finally
+            {
+                retryResponse.TrySetResult(new ProviderResult(ProviderResultStatus.Accepted));
+            }
+
+            Assert.All(duplicates, result => Assert.Equal(HandlingResult.Unresolved, result));
+            Assert.Equal(HandlingResult.Accepted, await owner);
+            await smsProvider.Received(2).SendAsync(command, Arg.Any<CancellationToken>());
+            Assert.Single(published);
+        }
+
+        #endregion
+
         #region Cancellation
 
         [Fact]
@@ -446,11 +599,27 @@ namespace Mkopa.OutboundSms.Application.Tests.Subscribers
             return Task.CompletedTask;
         }
 
+        private Task Schedule(SendSms retry, int attempt, TimeSpan delay, CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            // A retry is only scheduled after the store records it, so a redelivery cannot resubmit.
+            Assert.True(store.IsRetryScheduled(retry.CommandId, attempt - 1));
+            scheduled.Enqueue((retry, attempt, delay));
+            return Task.CompletedTask;
+        }
+
+        private Task<HandlingResult> DeliverScheduledRetryAsync()
+        {
+            Assert.True(scheduled.TryDequeue(out var retry));
+            return subscriber.HandleAsync(retry.Command, new DeliveryContext(retry.Attempt), default);
+        }
+
         private void AssertNoExternalCalls()
         {
             Assert.Empty(commandStore.ReceivedCalls());
             Assert.Empty(smsProvider.ReceivedCalls());
             Assert.Empty(eventPublisher.ReceivedCalls());
+            Assert.Empty(retryScheduler.ReceivedCalls());
         }
 
         private (LogLevel Level, string Message, Exception? Exception)[] GetLogEntries() =>

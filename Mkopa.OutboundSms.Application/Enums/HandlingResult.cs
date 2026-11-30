@@ -3,8 +3,9 @@ namespace Mkopa.OutboundSms.Application.Enums
     /// <summary>
     /// Specifies the outcome of handling a command.
     /// </summary>
-    /// <remarks>An unresolved result indicates that the command is reserved, but no saved outcome is
-    /// available.</remarks>
+    /// <remarks>Unresolved: another delivery holds the attempt, or it was interrupted before its result was recorded.
+    /// RetryScheduled: the provider did not accept the request and a later attempt is scheduled; no event yet.
+    /// Stale: a later attempt has already started, so this delivery was ignored.</remarks>
     public enum HandlingResult
     {
         Accepted,
@@ -13,6 +14,8 @@ namespace Mkopa.OutboundSms.Application.Enums
         Duplicate,
         Rejected,
         NotAccepted,
-        Unknown
+        Unknown,
+        RetryScheduled,
+        Stale
     }
 }

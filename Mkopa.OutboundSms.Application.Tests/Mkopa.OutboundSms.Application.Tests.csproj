@@ -21,6 +21,7 @@
 
   <ItemGroup>
     <ProjectReference Include="..\Mkopa.OutboundSms.Application\Mkopa.OutboundSms.Application.csproj" />
+    <ProjectReference Include="..\Mkopa.OutboundSms.Infrastructure\Mkopa.OutboundSms.Infrastructure.csproj" />
   </ItemGroup>
 
 </Project>
