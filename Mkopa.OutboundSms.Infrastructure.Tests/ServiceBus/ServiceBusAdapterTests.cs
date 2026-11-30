@@ -49,6 +49,8 @@ namespace Mkopa.OutboundSms.Infrastructure.Tests.ServiceBus
         [Theory]
         [InlineData("two")]
         [InlineData(0)]
+        [InlineData(true)]
+        [InlineData(2.4)]
         public void ReadAttempt_RejectsAMalformedAttempt(object attempt)
         {
             var message = ServiceBusModelFactory.ServiceBusReceivedMessage(

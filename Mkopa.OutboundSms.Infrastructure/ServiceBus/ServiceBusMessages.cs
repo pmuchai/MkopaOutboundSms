@@ -59,8 +59,9 @@ namespace Mkopa.OutboundSms.Infrastructure.ServiceBus
                 return 1;
             }
 
-            var attempt = Convert.ToInt32(value, CultureInfo.InvariantCulture);
-            return attempt >= 1 ? attempt : throw new FormatException($"{AttemptProperty} must be at least 1.");
+            return int.TryParse(value?.ToString(), NumberStyles.Integer, CultureInfo.InvariantCulture, out var attempt) && attempt >= 1
+                ? attempt
+                : throw new FormatException($"{AttemptProperty} must be at least 1.");
         }
 
         private static ServiceBusMessage Create<T>(T body, string? messageId, Guid? commandId) =>
