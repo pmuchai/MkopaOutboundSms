@@ -25,5 +25,12 @@ namespace Mkopa.OutboundSms.Application.Diagnostics
 
         [LoggerMessage(EventId = 1006, Level = LogLevel.Error, Message = "SMS provider returned a null or unsupported result for command {CommandId}; recording unknown outcome.")]
         internal static partial void ProviderContractViolation(ILogger logger, Guid commandId);
+
+        [LoggerMessage(EventId = 1007, Level = LogLevel.Warning, Message = "Command {CommandId} has had no outcome for longer than the in-flight timeout; recording unknown outcome.")]
+        internal static partial void InFlightTimeoutExpired(ILogger logger, Guid commandId);
+
+        [LoggerMessage(EventId = 1008, Level = LogLevel.Warning, Message = "Command {CommandId} already had outcome {RecordedStatus}; discarded {DiscardedStatus} and republished the recorded outcome.")]
+        internal static partial void OutcomeAlreadyRecorded(
+            ILogger logger, Guid commandId, SmsSubmissionStatus recordedStatus, SmsSubmissionStatus discardedStatus);
     }
 }

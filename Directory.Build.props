@@ -1,0 +1,8 @@
+<Project>
+
+  <PropertyGroup>
+    <!-- Same gate locally and in CI: a new warning fails the build instead of accumulating. -->
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+  </PropertyGroup>
+
+</Project>

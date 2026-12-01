@@ -16,6 +16,8 @@ namespace Mkopa.OutboundSms.Application.Subscribers
         private readonly ICommandStore commandStore;
         private readonly IEventPublisher eventPublisher;
         private readonly ICommandValidator validator;
+        private readonly SendSmsSubscriberOptions options;
+        private readonly TimeProvider timeProvider;
         private readonly ILogger<SendSmsSubscriber> logger;
 
         public SendSmsSubscriber(
@@ -23,12 +25,20 @@ namespace Mkopa.OutboundSms.Application.Subscribers
             ICommandStore commandStore,
             IEventPublisher eventPublisher,
             ICommandValidator validator,
+            SendSmsSubscriberOptions options,
+            TimeProvider timeProvider,
             ILogger<SendSmsSubscriber> logger)
         {
+            ArgumentNullException.ThrowIfNull(options);
+            ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(options.InFlightTimeout, TimeSpan.Zero);
+            ArgumentNullException.ThrowIfNull(timeProvider);
+
             this.smsProvider = smsProvider;
             this.commandStore = commandStore;
             this.eventPublisher = eventPublisher;
             this.validator = validator;
+            this.options = options;
+            this.timeProvider = timeProvider;
             this.logger = logger;
         }
 
@@ -71,37 +81,59 @@ namespace Mkopa.OutboundSms.Application.Subscribers
                 var claim = await commandStore.TryAcquireAsync(command.CommandId, cancellationToken);
                 if (!claim.Acquired)
                 {
-                    if (claim.Outcome is null)
+                    if (claim.Outcome is not null)
+                    {
+                        await eventPublisher.PublishAsync(claim.Outcome, cancellationToken);
+                        return HandlingResult.Duplicate;
+                    }
+
+                    if (timeProvider.GetUtcNow() - claim.ReservedAt < options.InFlightTimeout)
                     {
                         SubscriberLog.CommandAlreadyBeingProcessed(logger, command.CommandId);
                         return HandlingResult.Unresolved;
                     }
 
-                    await eventPublisher.PublishAsync(claim.Outcome, cancellationToken);
-
-                    return HandlingResult.Duplicate;
+                    // The attempt holding the claim has not finished in time, so it most likely stopped after
+                    // claiming. It may have reached the provider: answer the caller with Unknown, never resubmit.
+                    SubscriberLog.InFlightTimeoutExpired(logger, command.CommandId);
+                    var interrupted = CreateOutcome(
+                        command.CommandId,
+                        SmsSubmissionStatus.Unknown,
+                        SmsSubmissionErrorCodes.ProcessingInterrupted,
+                        SmsSubmissionOutcomeConstants.ProcessingInterruptedReason);
+                    return await RecordAndPublishAsync(interrupted, cancellationToken);
                 }
 
                 var outcome = validation == ValidationOutcome.None
                     ? await SubmitToProviderAsync(command, cancellationToken)
-                    : CreateOutcome(
-                        command.CommandId,
-                        SmsSubmissionStatus.Invalid,
-                        SmsSubmissionOutcomeConstants.ValidationFailedErrorCode,
-                        validation.ToString());
+                    : CreateInvalidOutcome(command.CommandId, validation);
 
-                // Preserve a possible submission result even if the caller cancelled.
-                await commandStore.SaveOutcomeAsync(outcome, CancellationToken.None);
-                SubscriberLog.RecordedOutcome(logger, outcome.Status, command.CommandId, outcome.EventId);
-                await eventPublisher.PublishAsync(outcome, cancellationToken);
-
-                return ToHandlingResult(outcome.Status);
+                return await RecordAndPublishAsync(outcome, cancellationToken);
             }
             catch (Exception ex)
             {
                 SubscriberLog.ProcessingFailed(logger, command.CommandId, ex.GetType().Name);
                 throw;
             }
+        }
+
+        // Preserves a possible submission result even if the caller cancelled. The first recorded outcome wins, so
+        // this publishes whichever outcome the store holds: every copy of a command's event must be identical.
+        private async Task<HandlingResult> RecordAndPublishAsync(
+            SmsSubmissionOutcome outcome, CancellationToken cancellationToken)
+        {
+            var recorded = await commandStore.SaveOutcomeAsync(outcome, CancellationToken.None);
+            if (recorded.EventId == outcome.EventId)
+            {
+                SubscriberLog.RecordedOutcome(logger, outcome.Status, outcome.CommandId, outcome.EventId);
+            }
+            else
+            {
+                SubscriberLog.OutcomeAlreadyRecorded(logger, outcome.CommandId, recorded.Status, outcome.Status);
+            }
+
+            await eventPublisher.PublishAsync(recorded, cancellationToken);
+            return ToHandlingResult(recorded.Status);
         }
 
         /// <summary>
@@ -124,12 +156,12 @@ namespace Mkopa.OutboundSms.Application.Subscribers
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
                 // Caller cancellation cannot establish that the provider did not accept the request.
-                return CreateUnknownOutcome(command.CommandId, SmsSubmissionOutcomeConstants.ProviderCallCancelledErrorCode);
+                return CreateUnknownOutcome(command.CommandId, SmsSubmissionErrorCodes.ProviderCallCancelled);
             }
             catch (Exception ex)
             {
                 SubscriberLog.ProviderCallFailed(logger, command.CommandId, ex.GetType().Name);
-                return CreateUnknownOutcome(command.CommandId, SmsSubmissionOutcomeConstants.ProviderCallFailedErrorCode);
+                return CreateUnknownOutcome(command.CommandId, SmsSubmissionErrorCodes.ProviderCallFailed);
             }
             finally
             {
@@ -137,6 +169,8 @@ namespace Mkopa.OutboundSms.Application.Subscribers
             }
         }
 
+        // The published ErrorCode is always one of the service's own codes, so callers never depend on the provider's
+        // vocabulary; the provider's code travels separately for support.
         private SmsSubmissionOutcome ToOutcome(Guid commandId, ProviderResult? response)
         {
             switch (response?.Status)
@@ -147,47 +181,72 @@ namespace Mkopa.OutboundSms.Application.Subscribers
 
                 case ProviderResultStatus.Rejected:
                     return CreateOutcome(commandId, SmsSubmissionStatus.Rejected,
-                        response.ErrorCode ?? SmsSubmissionOutcomeConstants.ProviderRejectedErrorCode,
+                        SmsSubmissionErrorCodes.ProviderRejected,
                         SmsSubmissionOutcomeConstants.ProviderRejectedReason,
-                        response.ProviderReference);
+                        response.ProviderReference,
+                        response.ErrorCode);
 
                 case ProviderResultStatus.NotAccepted:
                     return CreateOutcome(commandId, SmsSubmissionStatus.NotAccepted,
-                        response.ErrorCode ?? SmsSubmissionOutcomeConstants.ProviderNotAcceptedErrorCode,
+                        SmsSubmissionErrorCodes.ProviderNotAccepted,
                         SmsSubmissionOutcomeConstants.ProviderNotAcceptedReason,
-                        response.ProviderReference);
+                        response.ProviderReference,
+                        response.ErrorCode);
 
                 case ProviderResultStatus.Unknown:
                     return CreateUnknownOutcome(commandId,
-                        response.ErrorCode ?? SmsSubmissionOutcomeConstants.ProviderOutcomeUnknownErrorCode,
-                        response.ProviderReference);
+                        SmsSubmissionErrorCodes.ProviderOutcomeUnknown,
+                        response.ProviderReference,
+                        response.ErrorCode);
 
                 default:
                     SubscriberLog.ProviderContractViolation(logger, commandId);
-                    return CreateUnknownOutcome(commandId, SmsSubmissionOutcomeConstants.ProviderContractViolationErrorCode);
+                    return CreateUnknownOutcome(commandId, SmsSubmissionErrorCodes.ProviderContractViolation);
             }
         }
 
-        private static SmsSubmissionOutcome CreateUnknownOutcome(
-            Guid commandId, string errorCode, string? providerReference = null) =>
-            CreateOutcome(commandId, SmsSubmissionStatus.Unknown, errorCode,
-                SmsSubmissionOutcomeConstants.ProviderOutcomeUnknownReason, providerReference);
+        private SmsSubmissionOutcome CreateInvalidOutcome(Guid commandId, ValidationOutcome validation)
+        {
+            var (errorCode, reason) = validation switch
+            {
+                ValidationOutcome.PhoneNumberRequired => (
+                    SmsSubmissionErrorCodes.PhoneNumberRequired, SmsSubmissionOutcomeConstants.PhoneNumberRequiredReason),
+                ValidationOutcome.InvalidPhoneNumber => (
+                    SmsSubmissionErrorCodes.PhoneNumberInvalid, SmsSubmissionOutcomeConstants.PhoneNumberInvalidReason),
+                ValidationOutcome.MessageRequired => (
+                    SmsSubmissionErrorCodes.MessageRequired, SmsSubmissionOutcomeConstants.MessageRequiredReason),
+                ValidationOutcome.MessageTooLong => (
+                    SmsSubmissionErrorCodes.MessageTooLong, SmsSubmissionOutcomeConstants.MessageTooLongReason),
 
-        private static SmsSubmissionOutcome CreateOutcome(
+                // A rule added without its own code still tells the caller to fix the request.
+                _ => (SmsSubmissionErrorCodes.ValidationFailed, validation.ToString())
+            };
+
+            return CreateOutcome(commandId, SmsSubmissionStatus.Invalid, errorCode, reason);
+        }
+
+        private SmsSubmissionOutcome CreateUnknownOutcome(
+            Guid commandId, string errorCode, string? providerReference = null, string? providerErrorCode = null) =>
+            CreateOutcome(commandId, SmsSubmissionStatus.Unknown, errorCode,
+                SmsSubmissionOutcomeConstants.ProviderOutcomeUnknownReason, providerReference, providerErrorCode);
+
+        private SmsSubmissionOutcome CreateOutcome(
             Guid commandId,
             SmsSubmissionStatus status,
             string? errorCode = null,
             string? reason = null,
-            string? providerReference = null) =>
+            string? providerReference = null,
+            string? providerErrorCode = null) =>
             new()
             {
                 EventId = Guid.NewGuid(),
                 CommandId = commandId,
                 Status = status,
-                OccurredAt = DateTimeOffset.UtcNow,
+                OccurredAt = timeProvider.GetUtcNow(),
                 ErrorCode = errorCode,
                 Reason = reason,
-                ProviderReference = providerReference
+                ProviderReference = providerReference,
+                ProviderErrorCode = providerErrorCode
             };
 
         private static HandlingResult ToHandlingResult(SmsSubmissionStatus status) => status switch

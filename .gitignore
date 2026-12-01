@@ -15,6 +15,12 @@ coverage/
 *.coverage
 *.coveragexml
 
+# Contract snapshot output from a failed comparison; only *.approved.txt is committed
+*.received.txt
+
+# Mutation testing reports
+StrykerOutput/
+
 # NuGet package outputs
 *.nupkg
 *.snupkg

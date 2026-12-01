@@ -1,0 +1,34 @@
+sealed class Mkopa.OutboundSms.Contracts.Commands.SendSms
+  SendSms()
+  Guid SendSms.CommandId { get; init; }
+  string SendSms.MessageText { get; init; }
+  string SendSms.PhoneNumber { get; init; }
+static class Mkopa.OutboundSms.Contracts.Events.SmsSubmissionErrorCodes
+  const string SmsSubmissionErrorCodes.MessageRequired = "MESSAGE_REQUIRED"
+  const string SmsSubmissionErrorCodes.MessageTooLong = "MESSAGE_TOO_LONG"
+  const string SmsSubmissionErrorCodes.PhoneNumberInvalid = "PHONE_NUMBER_INVALID"
+  const string SmsSubmissionErrorCodes.PhoneNumberRequired = "PHONE_NUMBER_REQUIRED"
+  const string SmsSubmissionErrorCodes.ProcessingInterrupted = "PROCESSING_INTERRUPTED"
+  const string SmsSubmissionErrorCodes.ProviderCallCancelled = "PROVIDER_CALL_CANCELLED"
+  const string SmsSubmissionErrorCodes.ProviderCallFailed = "PROVIDER_CALL_FAILED"
+  const string SmsSubmissionErrorCodes.ProviderContractViolation = "PROVIDER_CONTRACT_VIOLATION"
+  const string SmsSubmissionErrorCodes.ProviderNotAccepted = "PROVIDER_NOT_ACCEPTED"
+  const string SmsSubmissionErrorCodes.ProviderOutcomeUnknown = "PROVIDER_OUTCOME_UNKNOWN"
+  const string SmsSubmissionErrorCodes.ProviderRejected = "PROVIDER_REJECTED"
+  const string SmsSubmissionErrorCodes.ValidationFailed = "VALIDATION_FAILED"
+sealed class Mkopa.OutboundSms.Contracts.Events.SmsSubmissionOutcome
+  SmsSubmissionOutcome()
+  required DateTimeOffset SmsSubmissionOutcome.OccurredAt { get; init; }
+  required Guid SmsSubmissionOutcome.CommandId { get; init; }
+  required Guid SmsSubmissionOutcome.EventId { get; init; }
+  required SmsSubmissionStatus SmsSubmissionOutcome.Status { get; init; }
+  string? SmsSubmissionOutcome.ErrorCode { get; init; }
+  string? SmsSubmissionOutcome.ProviderErrorCode { get; init; }
+  string? SmsSubmissionOutcome.ProviderReference { get; init; }
+  string? SmsSubmissionOutcome.Reason { get; init; }
+enum Mkopa.OutboundSms.Contracts.Events.SmsSubmissionStatus : int
+  SmsSubmissionStatus.Accepted = 1
+  SmsSubmissionStatus.Invalid = 2
+  SmsSubmissionStatus.Rejected = 3
+  SmsSubmissionStatus.NotAccepted = 4
+  SmsSubmissionStatus.Unknown = 5
