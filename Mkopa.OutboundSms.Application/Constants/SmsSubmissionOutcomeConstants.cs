@@ -1,19 +1,19 @@
 namespace Mkopa.OutboundSms.Application.Constants
 {
     /// <summary>
-    /// Provides error codes and reason messages for SMS submission outcomes.
+    /// Provides the human-readable reasons published with SMS submission outcomes.
     /// </summary>
+    /// <remarks>Error codes are part of the contract: see <c>SmsSubmissionErrorCodes</c>.</remarks>
     internal static class SmsSubmissionOutcomeConstants
     {
-        public const string ValidationFailedErrorCode = "VALIDATION_FAILED";
-        public const string ProviderRejectedErrorCode = "PROVIDER_REJECTED";
-        public const string ProviderNotAcceptedErrorCode = "PROVIDER_NOT_ACCEPTED";
-        public const string ProviderOutcomeUnknownErrorCode = "PROVIDER_OUTCOME_UNKNOWN";
-        public const string ProviderCallFailedErrorCode = "PROVIDER_CALL_FAILED";
-        public const string ProviderCallCancelledErrorCode = "PROVIDER_CALL_CANCELLED";
-        public const string ProviderContractViolationErrorCode = "PROVIDER_CONTRACT_VIOLATION";
+        public const string PhoneNumberRequiredReason = "PhoneNumber is required.";
+        public const string PhoneNumberInvalidReason = "PhoneNumber must be in E.164 format, for example +254712345678.";
+        public const string MessageRequiredReason = "MessageText is required.";
+        public const string MessageTooLongReason = "MessageText must be at most 1,600 characters.";
         public const string ProviderRejectedReason = "Provider rejected request.";
         public const string ProviderNotAcceptedReason = "Provider did not accept request.";
         public const string ProviderOutcomeUnknownReason = "Provider acceptance could not be established.";
+        public const string ProcessingInterruptedReason =
+            "Processing stopped after the request was claimed, so it may have reached the provider.";
     }
 }

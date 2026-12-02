@@ -1,0 +1,16 @@
+{
+  "stryker-config": {
+    "project": "Mkopa.OutboundSms.Application.csproj",
+    "test-projects": [ "Mkopa.OutboundSms.Application.Tests.csproj" ],
+    "mutate": [
+      "**/*.cs",
+      "!**/Diagnostics/**/*.cs"
+    ],
+    "reporters": [ "progress", "cleartext", "html" ],
+    "thresholds": {
+      "high": 95,
+      "low": 90,
+      "break": 85
+    }
+  }
+}

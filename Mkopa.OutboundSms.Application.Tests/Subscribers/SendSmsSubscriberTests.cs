@@ -15,15 +15,18 @@ using System.Diagnostics.Metrics;
 namespace Mkopa.OutboundSms.Application.Tests.Subscribers
 {
     /// <summary>
-    /// Tests SMS submission, validation, idempotency, failure handling, cancellation, and observability.
+    /// Tests SMS submission, validation, idempotency, partial failures and the in-flight timeout, cancellation, and
+    /// observability. Every published event is also checked against the caller contract (see the CallerContract part).
     /// </summary>
-    public sealed class SendSmsSubscriberTests
+    public sealed partial class SendSmsSubscriberTests
     {
         private const string PhoneNumber = "+254712345678";
         private const string MessageText = "private-message-content";
         private const string PrivateDetail = "private-provider-detail";
+        private static readonly TimeSpan InFlightTimeout = TimeSpan.FromMinutes(15);
 
-        private readonly InMemoryCommandStore store = new();
+        private readonly ManualTimeProvider clock = new();
+        private readonly InMemoryCommandStore store;
         private readonly ConcurrentQueue<SmsSubmissionOutcome> published = new();
         private readonly ICommandStore commandStore = Substitute.For<ICommandStore>();
         private readonly ISmsProvider smsProvider = Substitute.For<ISmsProvider>();
@@ -34,6 +37,7 @@ namespace Mkopa.OutboundSms.Application.Tests.Subscribers
 
         public SendSmsSubscriberTests()
         {
+            store = new InMemoryCommandStore(clock);
             logger.IsEnabled(Arg.Any<LogLevel>()).Returns(true);
 
             // The substitute delegates to the in-memory store so calls can be both verified and faulted.
@@ -46,12 +50,11 @@ namespace Mkopa.OutboundSms.Application.Tests.Subscribers
             smsProvider.SendAsync(Arg.Any<SendSms>(), Arg.Any<CancellationToken>())
                 .Returns(new ProviderResult(ProviderResultStatus.Accepted, "provider-ref"));
 
-            // Every publication in every test also verifies the outcome was saved first.
+            // Every publication in every test also verifies the outcome was saved first and honours the caller contract.
             eventPublisher.PublishAsync(Arg.Any<SmsSubmissionOutcome>(), Arg.Any<CancellationToken>())
                 .Returns(call => Publish(call.ArgAt<SmsSubmissionOutcome>(0), call.ArgAt<CancellationToken>(1)));
 
-            subscriber = new SendSmsSubscriber(
-                smsProvider, commandStore, eventPublisher, new SendSmsValidator(), logger);
+            subscriber = CreateSubscriber(new SendSmsValidator());
         }
 
         public enum ProviderFailure
@@ -90,12 +93,12 @@ namespace Mkopa.OutboundSms.Application.Tests.Subscribers
 
         [Theory]
         [InlineData(ProviderResultStatus.Rejected, null, HandlingResult.Rejected, SmsSubmissionStatus.Rejected, "PROVIDER_REJECTED")]
-        [InlineData(ProviderResultStatus.Rejected, "INVALID_DESTINATION", HandlingResult.Rejected, SmsSubmissionStatus.Rejected, "INVALID_DESTINATION")]
+        [InlineData(ProviderResultStatus.Rejected, "INVALID_DESTINATION", HandlingResult.Rejected, SmsSubmissionStatus.Rejected, "PROVIDER_REJECTED")]
         [InlineData(ProviderResultStatus.NotAccepted, null, HandlingResult.NotAccepted, SmsSubmissionStatus.NotAccepted, "PROVIDER_NOT_ACCEPTED")]
-        [InlineData(ProviderResultStatus.NotAccepted, "RETRY_EXHAUSTED", HandlingResult.NotAccepted, SmsSubmissionStatus.NotAccepted, "RETRY_EXHAUSTED")]
+        [InlineData(ProviderResultStatus.NotAccepted, "THROTTLED", HandlingResult.NotAccepted, SmsSubmissionStatus.NotAccepted, "PROVIDER_NOT_ACCEPTED")]
         [InlineData(ProviderResultStatus.Unknown, null, HandlingResult.Unknown, SmsSubmissionStatus.Unknown, "PROVIDER_OUTCOME_UNKNOWN")]
-        [InlineData(ProviderResultStatus.Unknown, "GATEWAY_TIMEOUT", HandlingResult.Unknown, SmsSubmissionStatus.Unknown, "GATEWAY_TIMEOUT")]
-        public async Task HandleAsync_ProviderDoesNotAccept_PublishesMatchingStatusAndErrorCode(
+        [InlineData(ProviderResultStatus.Unknown, "GATEWAY_TIMEOUT", HandlingResult.Unknown, SmsSubmissionStatus.Unknown, "PROVIDER_OUTCOME_UNKNOWN")]
+        public async Task HandleAsync_ProviderDoesNotAccept_PublishesStatusWithServiceErrorCodeAndProviderCodeSeparately(
             ProviderResultStatus providerStatus,
             string? providerErrorCode,
             HandlingResult expectedResult,
@@ -106,10 +109,12 @@ namespace Mkopa.OutboundSms.Application.Tests.Subscribers
 
             var result = await subscriber.HandleAsync(command, default);
 
+            // Callers branch on the service's own code; the provider's vocabulary is passed through for support only.
             Assert.Equal(expectedResult, result);
             var outcome = Assert.Single(published);
             Assert.Equal(expectedStatus, outcome.Status);
             Assert.Equal(expectedErrorCode, outcome.ErrorCode);
+            Assert.Equal(providerErrorCode, outcome.ProviderErrorCode);
             Assert.Equal("provider-ref", outcome.ProviderReference);
             Assert.Equal(outcome, store.GetOutcome(command.CommandId));
         }
@@ -149,21 +154,21 @@ namespace Mkopa.OutboundSms.Application.Tests.Subscribers
 
         #region Validation
 
-        public static TheoryData<string?, string?, ValidationOutcome> InvalidCommands => new()
+        public static TheoryData<string?, string?, string> InvalidCommands => new()
         {
-            { null, MessageText, ValidationOutcome.PhoneNumberRequired },
-            { "0712345678", MessageText, ValidationOutcome.InvalidPhoneNumber },
-            { "+254 712 345 678", MessageText, ValidationOutcome.InvalidPhoneNumber },
-            { "+2547123456789012", MessageText, ValidationOutcome.InvalidPhoneNumber },
-            { PhoneNumber, null, ValidationOutcome.MessageRequired },
-            { PhoneNumber, " ", ValidationOutcome.MessageRequired },
-            { PhoneNumber, new string('a', 1601), ValidationOutcome.MessageTooLong }
+            { null, MessageText, SmsSubmissionErrorCodes.PhoneNumberRequired },
+            { "0712345678", MessageText, SmsSubmissionErrorCodes.PhoneNumberInvalid },
+            { "+254 712 345 678", MessageText, SmsSubmissionErrorCodes.PhoneNumberInvalid },
+            { "+2547123456789012", MessageText, SmsSubmissionErrorCodes.PhoneNumberInvalid },
+            { PhoneNumber, null, SmsSubmissionErrorCodes.MessageRequired },
+            { PhoneNumber, " ", SmsSubmissionErrorCodes.MessageRequired },
+            { PhoneNumber, new string('a', 1601), SmsSubmissionErrorCodes.MessageTooLong }
         };
 
         [Theory]
         [MemberData(nameof(InvalidCommands))]
         public async Task HandleAsync_InvalidCommand_PublishesInvalidWithoutCallingProvider(
-            string? phoneNumber, string? message, ValidationOutcome expectedReason)
+            string? phoneNumber, string? message, string expectedErrorCode)
         {
             var invalid = CreateCommand(command.CommandId, phoneNumber, message);
 
@@ -173,8 +178,7 @@ namespace Mkopa.OutboundSms.Application.Tests.Subscribers
             Assert.Empty(smsProvider.ReceivedCalls());
             var outcome = Assert.Single(published);
             Assert.Equal(SmsSubmissionStatus.Invalid, outcome.Status);
-            Assert.Equal("VALIDATION_FAILED", outcome.ErrorCode);
-            Assert.Equal(expectedReason.ToString(), outcome.Reason);
+            Assert.Equal(expectedErrorCode, outcome.ErrorCode);
             Assert.Equal(outcome, store.GetOutcome(command.CommandId));
         }
 
@@ -214,8 +218,7 @@ namespace Mkopa.OutboundSms.Application.Tests.Subscribers
             var failure = new InvalidOperationException("validator bug");
             var throwingValidator = Substitute.For<ICommandValidator>();
             throwingValidator.Validate(Arg.Any<SendSms>()).Returns(_ => throw failure);
-            var failingSubscriber = new SendSmsSubscriber(
-                smsProvider, commandStore, eventPublisher, throwingValidator, logger);
+            var failingSubscriber = CreateSubscriber(throwingValidator);
 
             var actual = await Record.ExceptionAsync(() => failingSubscriber.HandleAsync(command, default));
 
@@ -314,7 +317,7 @@ namespace Mkopa.OutboundSms.Application.Tests.Subscribers
         public async Task HandleAsync_SaveFails_PublishesNothingAndRedeliveryDoesNotResubmit()
         {
             commandStore.Configure().SaveOutcomeAsync(Arg.Any<SmsSubmissionOutcome>(), Arg.Any<CancellationToken>())
-                .Returns(Task.FromException(new IOException("private-store-detail")));
+                .Returns(Task.FromException<SmsSubmissionOutcome>(new IOException("private-store-detail")));
 
             await Assert.ThrowsAsync<IOException>(() => subscriber.HandleAsync(command, default));
             var redelivery = await subscriber.HandleAsync(command, default);
@@ -344,6 +347,72 @@ namespace Mkopa.OutboundSms.Application.Tests.Subscribers
             Assert.Equal(HandlingResult.Duplicate, redelivery);
             await smsProvider.Received(1).SendAsync(command, Arg.Any<CancellationToken>());
             Assert.Equal(saved, Assert.Single(published));
+        }
+
+        [Fact]
+        public async Task HandleAsync_NoOutcomeWithinInFlightTimeout_PublishesUnknownWithoutResubmitting()
+        {
+            // The first attempt stops after calling the provider but before saving its outcome.
+            var saveAttempts = 0;
+            commandStore.Configure().SaveOutcomeAsync(Arg.Any<SmsSubmissionOutcome>(), Arg.Any<CancellationToken>())
+                .Returns(call => ++saveAttempts == 1
+                    ? Task.FromException<SmsSubmissionOutcome>(new IOException("store unavailable"))
+                    : store.SaveOutcomeAsync(call.ArgAt<SmsSubmissionOutcome>(0), call.ArgAt<CancellationToken>(1)));
+            await Assert.ThrowsAsync<IOException>(() => subscriber.HandleAsync(command, default));
+
+            clock.Advance(InFlightTimeout - TimeSpan.FromTicks(1));
+            var beforeTimeout = await subscriber.HandleAsync(command, default);
+            clock.Advance(TimeSpan.FromTicks(1));
+            var atTimeout = await subscriber.HandleAsync(command, default);
+
+            // The caller gets a final answer instead of silence, and the possibly-sent SMS is never resubmitted.
+            Assert.Equal(HandlingResult.Unresolved, beforeTimeout);
+            Assert.Equal(HandlingResult.Unknown, atTimeout);
+            await smsProvider.Received(1).SendAsync(command, Arg.Any<CancellationToken>());
+            Assert.Single(GetLogEntries(),
+                entry => entry.Level == LogLevel.Warning && entry.Message.Contains("in-flight timeout"));
+            var outcome = Assert.Single(published);
+            Assert.Equal(SmsSubmissionStatus.Unknown, outcome.Status);
+            Assert.Equal(SmsSubmissionErrorCodes.ProcessingInterrupted, outcome.ErrorCode);
+            Assert.Equal(clock.GetUtcNow(), outcome.OccurredAt);
+            Assert.Equal(HandlingResult.Duplicate, await subscriber.HandleAsync(command, default));
+            Assert.Equal(outcome, published.Last());
+        }
+
+        [Fact]
+        public async Task HandleAsync_AttemptFinishesAfterInFlightTimeout_PublishesRecordedUnknownInsteadOfItsResult()
+        {
+            var providerResponse = new TaskCompletionSource<ProviderResult>(
+                TaskCreationOptions.RunContinuationsAsynchronously);
+            smsProvider.Configure().SendAsync(Arg.Any<SendSms>(), Arg.Any<CancellationToken>())
+                .Returns(providerResponse.Task);
+            var slowAttempt = subscriber.HandleAsync(command, default);
+
+            clock.Advance(InFlightTimeout);
+            var redelivery = await subscriber.HandleAsync(command, default);
+            providerResponse.SetResult(new ProviderResult(ProviderResultStatus.Accepted, "provider-ref"));
+
+            // The first recorded outcome wins, so callers never see two different outcomes for one CommandId.
+            Assert.Equal(HandlingResult.Unknown, redelivery);
+            Assert.Equal(HandlingResult.Unknown, await slowAttempt);
+            Assert.Equal(2, published.Count);
+            Assert.All(published, outcome => Assert.Equal(store.GetOutcome(command.CommandId), outcome));
+            Assert.Equal(SmsSubmissionErrorCodes.ProcessingInterrupted, published.First().ErrorCode);
+            var discarded = Assert.Single(GetLogEntries(), entry => entry.Message.Contains("discarded"));
+            Assert.Equal(LogLevel.Warning, discarded.Level);
+            Assert.Contains(nameof(SmsSubmissionStatus.Accepted), discarded.Message);
+        }
+
+        [Theory]
+        [InlineData(0)]
+        [InlineData(-1)]
+        public void Constructor_NonPositiveInFlightTimeout_Throws(long ticks)
+        {
+            // A zero timeout would answer Unknown to every concurrent redelivery of a command still being sent.
+            var options = new SendSmsSubscriberOptions { InFlightTimeout = TimeSpan.FromTicks(ticks) };
+
+            Assert.Throws<ArgumentOutOfRangeException>(() => new SendSmsSubscriber(
+                smsProvider, commandStore, eventPublisher, new SendSmsValidator(), options, clock, logger));
         }
 
         #endregion
@@ -421,6 +490,10 @@ namespace Mkopa.OutboundSms.Application.Tests.Subscribers
             Guid commandId, string? phoneNumber = PhoneNumber, string? message = MessageText) =>
             new() { CommandId = commandId, PhoneNumber = phoneNumber!, MessageText = message! };
 
+        private SendSmsSubscriber CreateSubscriber(ICommandValidator validator) =>
+            new(smsProvider, commandStore, eventPublisher, validator,
+                new SendSmsSubscriberOptions { InFlightTimeout = InFlightTimeout }, clock, logger);
+
         private void ProviderReturns(ProviderResult result) =>
             smsProvider.Configure().SendAsync(Arg.Any<SendSms>(), Arg.Any<CancellationToken>()).Returns(result);
 
@@ -442,6 +515,7 @@ namespace Mkopa.OutboundSms.Application.Tests.Subscribers
         {
             cancellationToken.ThrowIfCancellationRequested();
             Assert.Equal(outcome, store.GetOutcome(outcome.CommandId));
+            AssertHonoursCallerContract(outcome);
             published.Enqueue(outcome);
             return Task.CompletedTask;
         }

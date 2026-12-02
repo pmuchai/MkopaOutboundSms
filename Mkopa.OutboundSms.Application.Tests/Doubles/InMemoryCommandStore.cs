@@ -9,7 +9,7 @@ namespace Mkopa.OutboundSms.Application.Tests.Doubles
     /// Stores command reservations and submission outcomes in memory.
     /// </summary>
     /// <remarks>State is not persisted and is lost when the store is discarded.</remarks>
-    public sealed class InMemoryCommandStore : ICommandStore
+    public sealed class InMemoryCommandStore(TimeProvider timeProvider) : ICommandStore
     {
         private readonly ConcurrentDictionary<Guid, InMemoryCommandRecord> records = new();
 
@@ -18,19 +18,19 @@ namespace Mkopa.OutboundSms.Application.Tests.Doubles
             CancellationToken cancellationToken)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            var now = DateTimeOffset.UtcNow;
+            var now = timeProvider.GetUtcNow();
             var record = new InMemoryCommandRecord(commandId, now, now);
 
             if (records.TryAdd(commandId, record))
             {
-                return Task.FromResult(new CommandClaim(true));
+                return Task.FromResult(new CommandClaim(true, now));
             }
 
-            return Task.FromResult(
-                new CommandClaim(false, records[commandId].Outcome));
+            var existing = records[commandId];
+            return Task.FromResult(new CommandClaim(false, existing.CreatedAt, existing.Outcome));
         }
 
-        public Task SaveOutcomeAsync(
+        public Task<SmsSubmissionOutcome> SaveOutcomeAsync(
             SmsSubmissionOutcome outcome,
             CancellationToken cancellationToken)
         {
@@ -38,26 +38,21 @@ namespace Mkopa.OutboundSms.Application.Tests.Doubles
 
             while (records.TryGetValue(outcome.CommandId, out var current))
             {
+                // First write wins: a later outcome for the same command is never stored.
                 if (current.Outcome is not null)
                 {
-                    if (current.Outcome == outcome)
-                    {
-                        return Task.CompletedTask;
-                    }
-
-                    throw new InvalidOperationException(
-                        "The command already has a different outcome.");
+                    return Task.FromResult(current.Outcome);
                 }
 
                 var updated = current with
                 {
                     Outcome = outcome,
-                    UpdatedAt = DateTimeOffset.UtcNow
+                    UpdatedAt = timeProvider.GetUtcNow()
                 };
 
                 if (records.TryUpdate(outcome.CommandId, updated, current))
                 {
-                    return Task.CompletedTask;
+                    return Task.FromResult(outcome);
                 }
             }
 
