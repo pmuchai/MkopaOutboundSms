@@ -79,6 +79,7 @@ namespace Mkopa.OutboundSms.Application.Tests.Contract
             var required = property.IsDefined(typeof(RequiredMemberAttribute)) ? "required " : string.Empty;
             var nullable = !property.PropertyType.IsValueType
                 && nullability.Create(property).ReadState == NullabilityState.Nullable ? "?" : string.Empty;
+            var getter = property.GetMethod is { IsPublic: true } ? " get;" : string.Empty;
             var setter = property.SetMethod switch
             {
                 null or { IsPublic: false } => string.Empty,
@@ -86,7 +87,7 @@ namespace Mkopa.OutboundSms.Application.Tests.Contract
                 _ => " set;"
             };
 
-            return $"{required}{TypeName(property.PropertyType)}{nullable} {type.Name}.{property.Name} {{ get;{setter} }}";
+            return $"{required}{TypeName(property.PropertyType)}{nullable} {type.Name}.{property.Name} {{{getter}{setter} }}";
         }
 
         private static string Kind(Type type) => type switch
