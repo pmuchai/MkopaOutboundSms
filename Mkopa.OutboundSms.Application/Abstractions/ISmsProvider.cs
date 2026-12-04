@@ -11,7 +11,8 @@ namespace Mkopa.OutboundSms.Application.Abstractions
         /// <remarks>
         /// Adapters classify expected transport failures as results: NotAccepted when the provider definitely did not
         /// take the request, Unknown when acceptance is uncertain. Exceptions and invalid results are treated as Unknown.
-        /// Implementations may perform bounded internal retries only when resubmission is safe.
+        /// Implementations should not retry: the subscriber schedules retries of NotAccepted results with backoff, so
+        /// internal retries would multiply provider calls.
         /// </remarks>
         Task<ProviderResult> SendAsync(SendSms command, CancellationToken cancellationToken);
     }
